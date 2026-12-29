@@ -1,0 +1,7 @@
+dist/
+*.o
+__pycache__/
+.DS_Store
+# ссылка абонента никогда не попадает в репозиторий
+/ilook.txt
+link.txt

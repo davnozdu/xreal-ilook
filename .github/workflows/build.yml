@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+    branches: ['main']
+    paths-ignore:
+      - '**.md'
+      - '.github/FUNDING.yml'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Server against a fake portal (AddressSanitizer)
+        run: |
+          python3 build.py --asan --cc clang-18
+          python3 tests/test_server.py
+
+  arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: zig
+        run: |
+          curl -sSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o /tmp/zig.tar.xz
+          tar -C /tmp -xf /tmp/zig.tar.xz
+          echo "/tmp/zig-linux-x86_64-0.13.0" >> $GITHUB_PATH
+      - name: Build and package
+        run: |
+          python3 build.py
+          file dist/ilook dist/xreal_plex
+          readelf -V dist/xreal_plex | grep -o "GLIBC_[0-9.]*" | sort -u
+          sh xpkg/make.sh "ci-${GITHUB_SHA::7}" "$PWD/dist/xreal-ilook.tar.gz"
+          (cd dist && sha256sum xreal-ilook.tar.gz ilook xreal_plex | tee SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xreal-ilook-arm64
+          path: dist/
