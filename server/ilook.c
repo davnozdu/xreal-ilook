@@ -32,7 +32,11 @@
 
 static char config_path[300] = "/media_data/ilook.txt";
 static char state_dir[300] = "/usrdata/ilook/cache";
+static char log_path[300];
 static int port = 8140;
+
+/* the launcher's switch "Debug Logs": without it no log is written */
+#define DEBUG_LOGS_FLAG "/usrdata/opt/var/debug-logs"
 
 /* ------------------------------------------------------------------- basics */
 
@@ -48,15 +52,17 @@ void log_secret(const char *key) { snprintf(secret, sizeof secret, "%s", key); }
 
 void logf_(const char *fmt, ...) {
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-    char line[700], path[340];
+    char line[700];
     va_list ap;
+    /* in RAM even when it is on: the internal storage wears out */
+    const char *path = log_path[0] ? log_path : "/tmp/ilook.log";
+    if (!log_path[0] && access(DEBUG_LOGS_FLAG, F_OK) != 0) return;
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     pthread_mutex_lock(&m);
     size_t n = strlen(secret);
     for (char *at; n && (at = strstr(line, secret));) memset(at, '*', n);
-    snprintf(path, sizeof path, "%s/ilook.log", state_dir);
     struct stat st;
     FILE *f = fopen(path, stat(path, &st) == 0 && st.st_size > 256 * 1024 ? "w" : "a");
     if (f) { fprintf(f, "[t %lld] %s\n", ms_now(), line); fclose(f); }
@@ -592,7 +598,7 @@ static int menu_load(void) {
 
 /* ------------------------------------------------------- what the viewer did */
 
-enum { MOST_PLACES = 5000, MOST_RECENT = 40, GLANCE_MS = 30000 };
+enum { MOST_PLACES = 5000, MOST_RECENT = 40, GLANCE_MS = 30000, PLACE_SAVE_MS = 60000 };
 struct place { char key[16]; int ms, length; int seen; };
 static struct place *places;
 static int places_n;
@@ -632,7 +638,9 @@ static struct place *place_find(const char *key) {
 }
 
 /* the newest at the end, so that the oldest go when there are too many */
-static void place_set(const char *key, int ms, int length, int seen) {
+static void place_set(const char *key, int ms, int length, int seen, int playing) {
+    static long long saved;
+    static char last[sizeof ((struct place *)0)->key];
     struct place p = {.ms = ms, .length = length, .seen = seen};
     snprintf(p.key, sizeof p.key, "%s", key);
     struct place *old = place_find(key);
@@ -642,6 +650,11 @@ static void place_set(const char *key, int ms, int length, int seen) {
         places_n--;
     } else if (places_n == MOST_PLACES) memmove(places, places + 1, (size_t)--places_n * sizeof *places);
     places[places_n++] = p;
+    /* The player tells the place every few seconds. Each save wears the internal storage, so a
+     * running film is saved once a minute, and at once when it is paused or closed. */
+    if (playing && !strcmp(last, key) && ms_now() - saved < PLACE_SAVE_MS) return;
+    saved = ms_now();
+    snprintf(last, sizeof last, "%s", key);
     struct sb b = {0};
     for (int i = 0; i < places_n; i++) sb_fmt(&b, "%s\t%d\t%d\t%d\n", places[i].key, places[i].ms, places[i].length, places[i].seen);
     save_file("places.tsv", &b);
@@ -734,19 +747,19 @@ static void finished(const char *key) {
     struct item *next = NULL;
     for (int i = 0; l && i < l->cap && l->items[i]; i++)
         if (l->items[i] == it && i + 1 < l->cap) next = l->items[i + 1];
-    place_set(key, 0, 0, 1);
+    place_set(key, 0, 0, 1, 0);
     recent_put(season ? season : it, next, !next);
     pthread_mutex_unlock(&db);
 }
 
-static void watched(const char *key, long long ms, long long length) {
+static void watched(const char *key, long long ms, long long length, int playing) {
     if (ms < 0 || ms > 1000000000 || length < 0 || length > 1000000000) return;
     if (length > 300000 && ms > length - length / 25) { finished(key); return; }   /* only the credits are left */
     if (ms < GLANCE_MS) return;
     pthread_mutex_lock(&db);
     struct item *it = item_find(key);
     if (it) {
-        place_set(key, (int)ms, (int)length, 0);
+        place_set(key, (int)ms, (int)length, 0, playing);
         recent_put(it->season ? it->season : it, it->season ? it : NULL, 0);
     }
     pthread_mutex_unlock(&db);
@@ -1208,7 +1221,9 @@ static void answer(int fd, const char *method, char *path, const char *range) {
         pthread_mutex_unlock(&db);
     } else if (!strcmp(path, "/:/timeline")) {
         query(q, "ratingKey", value, sizeof value);
-        watched(value, query_num(q, "time", 0), query_num(q, "duration", 0));
+        char state[16];
+        query(q, "state", state, sizeof state);
+        watched(value, query_num(q, "time", 0), query_num(q, "duration", 0), !strcmp(state, "playing"));
         sb_put(&b, "<ok/>\n");
     } else if (!strcmp(path, "/:/scrobble")) {
         query(q, "key", value, sizeof value);
@@ -1251,6 +1266,7 @@ static void *connection(void *arg) {
 int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--config")) snprintf(config_path, sizeof config_path, "%s", argv[i + 1]);
+        else if (!strcmp(argv[i], "--log")) snprintf(log_path, sizeof log_path, "%s", argv[i + 1]);
         else if (!strcmp(argv[i], "--dir")) snprintf(state_dir, sizeof state_dir, "%s", argv[i + 1]);
         else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
         else { fprintf(stderr, "ilook: unknown option %s\n", argv[i]); return 2; }

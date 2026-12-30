@@ -146,6 +146,8 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class Case(unittest.TestCase):
+    log = True
+
     def setUp(self):
         Portal.asked, Portal.fetched, Portal.down, Portal.cut, Portal.slow, Portal.no_range = [], [], False, {}, {}, False
         self.portal = Server(('127.0.0.1', 0), Portal)
@@ -160,7 +162,8 @@ class Case(unittest.TestCase):
     def start(self):
         with socketserver.TCPServer(('127.0.0.1', 0), None) as s:
             self.port = s.server_address[1]
-        self.run_ = subprocess.Popen([EXE, '--config', self.config, '--dir', self.dir / 'state', '--port', str(self.port)],
+        self.run_ = subprocess.Popen([EXE, '--config', self.config, '--dir', self.dir / 'state', '--port', str(self.port),
+                                      *(('--log', self.dir / 'ilook.log') if self.log else ())],
                                      stderr=subprocess.PIPE)
         for _ in range(100):
             try:
@@ -180,7 +183,7 @@ class Case(unittest.TestCase):
     def tearDown(self):
         self.stop()
         # the key stays in the link file, whatever happened
-        for f in (self.dir / 'state').iterdir():
+        for f in [*(self.dir / 'state').iterdir(), *self.dir.glob('ilook.log')]:
             self.assertNotIn(KEY, f.read_text(), f.name)
         self.portal.shutdown()
         self.portal.server_close()
@@ -295,8 +298,8 @@ class Watching(Case):
         self.get(self.tab('Сериалы'))
         self.get('/library/metadata/s700/children')
 
-    def at(self, key, minutes, length=100):
-        self.get(f'/:/timeline?ratingKey={key}&state=playing&time={minutes * 60000}&duration={length * 60000}')
+    def at(self, key, minutes, length=100, state='playing'):
+        self.get(f'/:/timeline?ratingKey={key}&state={state}&time={minutes * 60000}&duration={length * 60000}')
 
     def again(self):
         self.stop()
@@ -316,6 +319,33 @@ class Watching(Case):
         self.at('f1000', 98)
         self.assertEqual([x.get('ratingKey') for x in self.get('/library/recent')], ['f1001'])
         self.assertEqual(self.get('/library/metadata/f1000')[0].get('viewCount'), '1')
+
+    def test_storage_is_spared(self):
+        places = self.dir / 'state' / 'places.tsv'
+        self.at('f1000', 30)
+        first = places.stat()
+        for minute in range(31, 41):                                # a running film: not at every report
+            self.at('f1000', minute)
+        self.assertEqual(places.stat().st_ino, first.st_ino)
+        self.assertEqual(self.get('/library/metadata/f1000')[0].get('viewOffset'), str(40 * 60000))
+        self.at('f1000', 41, state='paused')
+        self.assertIn('f1000\t%d\t' % (41 * 60000), places.read_text())
+        self.at('f1000', 42)
+        self.at('f1000', 43, state='stopped')
+        self.again()
+        self.assertEqual(self.get('/library/recent')[0].get('viewOffset'), str(43 * 60000))
+
+    def test_no_log_unless_asked(self):
+        self.stop()
+        self.log = False
+        (self.dir / 'ilook.log').unlink()
+        self.start()
+        self.get('/status')
+        self.get(self.tab('Фильмы'))
+        self.play('f1000')
+        self.at('f1000', 30)
+        self.assertEqual([str(f) for f in self.dir.rglob('*.log')], [])
+        self.assertFalse(Path('/tmp/ilook.log').exists())
 
     def test_series(self):
         self.at('e701', 20, 45)
@@ -394,7 +424,7 @@ class Playing(Case):
         base = self.play('f1000').rsplit('/', 1)[0]
         for i in range(5):
             self.assertEqual(self.raw(f'{base}/{i}.ts')[1], SEGMENT[i])
-        log = (self.dir / 'state' / 'ilook.log').read_text()
+        log = (self.dir / 'ilook.log').read_text()
         self.assertRegex(log, r'segment 3: 195 KB in 1\d\d\d ms, answer after 1\d\d\d ms, tries 1, player at 3, 0 ready ahead')
         self.assertRegex(log, r'segment 3: the player waited \d+ ms for data')
         self.assertNotRegex(log, r'segment [0124]: the player waited')
