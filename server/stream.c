@@ -102,10 +102,21 @@ static int append(struct seg *s, const unsigned char *buf, int n) {
     return 0;
 }
 
+/* Under the lock. For complaints about a stuttering film: how fast the network was, how much
+ * of the film was ready in advance. */
+static void log_loaded(const struct film *f, int i, long long answer, long long took, int tries) {
+    int ready = 0;
+    while (f->want + 1 + ready < f->n && f->seg[f->want + 1 + ready].state == READY) ready++;
+    if (i == f->want + 1 + ready) ready++;      /* this one is marked a moment later */
+    logf_("segment %d: %d KB in %lld ms, answer after %lld ms, tries %d, player at %d, %d ready ahead",
+          i, f->seg[i].len >> 10, took, answer, tries, f->want, ready);
+}
+
 static void fetch(struct film *f, int i, unsigned char *buf) {
     struct seg *s = &f->seg[i];
     long long progress = ms_now();
-    int failures = 0, refused = 0;
+    long long begun = progress, first = 0;
+    int failures = 0, refused = 0, tries = 0;
     for (;;) {
         struct hstream h;
         struct hresp r;
@@ -113,7 +124,9 @@ static void fetch(struct film *f, int i, unsigned char *buf) {
         int skip = 0, state = LOADING;
         if (s->len) snprintf(range, sizeof range, "Range: bytes=%d-\r\n", s->len);   /* only this thread changes len */
         int rc = http_open(s->url, range, 12000, &h, &r);
+        tries++;
         if (rc == 0) {
+            if (!first) first = ms_now();
             if (s->len && r.status == 200) skip = s->len;      /* from the start again */
             pthread_mutex_lock(&lock);
             if (r.length >= 0) s->total = r.status == 206 ? s->len + r.length : r.length;
@@ -151,6 +164,7 @@ static void fetch(struct film *f, int i, unsigned char *buf) {
             if (state == LOADING && unwanted(f, i)) state = EMPTY;
         }
         if (state != LOADING) {
+            if (state == READY) log_loaded(f, i, first - begun, ms_now() - begun, tries);
             if (state == FAILED) {
                 logf_("segment %d: gave up (http %d)", i, rc == -2 ? r.status : 0);
                 if (!s->readers) { state = EMPTY; f->rest_until = ms_now() + 5000; }
@@ -368,6 +382,7 @@ static void serve_segment(int fd, struct film *f, int i, const char *range, int 
     if (s->state == FAILED) seg_drop(s);
     pthread_cond_broadcast(&moved);
     long long since = ms_now();
+    int early = i > 0 && s->state != READY;      /* the player came before the segment was here */
     while (f == cur && s->state != FAILED && s->state != READY && !(s->state == LOADING && s->len) &&
            ms_now() - since < STALL_MS + 5000)
         cond_wait_ms(&moved, &lock, 1000);
@@ -391,7 +406,7 @@ static void serve_segment(int fd, struct film *f, int i, const char *range, int 
         n = snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n");
     }
     int ok = send_all(fd, head, (size_t)n) == 0 && usable && !head_only && (total < 0 || from < total);
-    long long pos = from, idle = ms_now();
+    long long pos = from, idle = ms_now(), waited = idle - since;
     pthread_mutex_lock(&lock);
     while (ok) {
         long long left = s->len - pos;
@@ -407,8 +422,11 @@ static void serve_segment(int fd, struct film *f, int i, const char *range, int 
             continue;
         }
         if (s->state != LOADING || (total >= 0 && pos > to) || f != cur || ms_now() - idle > STALL_MS + 5000) break;
+        long long before = ms_now();
         cond_wait_ms(&moved, &lock, 1000);
+        waited += ms_now() - before;
     }
+    if (early && waited > 200) logf_("segment %d: the player waited %lld ms for data", i, waited);
     s->readers--;
     pthread_cond_broadcast(&moved);
     pthread_mutex_unlock(&lock);

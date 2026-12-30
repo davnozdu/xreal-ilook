@@ -32,6 +32,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
     fetched = []        # (path, Range)
     down = False
     cut = {}            # path -> how many times to break off in the middle
+    slow = {}           # path -> seconds before the answer
     no_range = False
     lock = threading.Lock()
 
@@ -117,6 +118,7 @@ class Portal(http.server.BaseHTTPRequestHandler):
         if name.startswith('v'):
             return self.reply(('#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n' + ''.join(
                 f'#EXTINF:10.0,\nseg{i}.ts\n' for i in range(12)) + '#EXT-X-ENDLIST\n').encode())
+        time.sleep(Portal.slow.get(self.path, 0))
         body, status, extra = SEGMENT[int(m[3])], 200, []
         r = re.fullmatch(r'bytes=(\d+)-', self.headers.get('Range') or '')
         if r and not Portal.no_range:
@@ -145,7 +147,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class Case(unittest.TestCase):
     def setUp(self):
-        Portal.asked, Portal.fetched, Portal.down, Portal.cut, Portal.no_range = [], [], False, {}, False
+        Portal.asked, Portal.fetched, Portal.down, Portal.cut, Portal.slow, Portal.no_range = [], [], False, {}, {}, False
         self.portal = Server(('127.0.0.1', 0), Portal)
         threading.Thread(target=self.portal.serve_forever, daemon=True).start()
         self.tmp = tempfile.TemporaryDirectory()
@@ -386,6 +388,16 @@ class Playing(Case):
                 for i in (0, 1, 5):
                     self.assertEqual(self.raw(f'{base}/{i}.ts')[1], SEGMENT[i])
                 self.assertEqual(set(Portal.cut.values()), {0})
+
+    def test_log_tells_who_was_late(self):
+        Portal.slow = {f'/{KEY}/1000/seg3.ts': 1.0}
+        base = self.play('f1000').rsplit('/', 1)[0]
+        for i in range(5):
+            self.assertEqual(self.raw(f'{base}/{i}.ts')[1], SEGMENT[i])
+        log = (self.dir / 'state' / 'ilook.log').read_text()
+        self.assertRegex(log, r'segment 3: 195 KB in 1\d\d\d ms, answer after 1\d\d\d ms, tries 1, player at 3, 0 ready ahead')
+        self.assertRegex(log, r'segment 3: the player waited \d+ ms for data')
+        self.assertNotRegex(log, r'segment [0124]: the player waited')
 
     def test_seek_and_next_film(self):
         base = self.play('f1000').rsplit('/', 1)[0]
