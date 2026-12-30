@@ -53,7 +53,7 @@ QUALITY=1080
 ## Установка
 
 Архив `xreal-ilook.tar.gz` из [релиза](https://github.com/davnozdu/xreal-ilook/releases) сделан в формате
-[xreal-installer](https://github.com/davnozdu/xreal-installer). Нужны пакеты `launcher` и `player`.
+[xreal-installer](https://github.com/davnozdu/xreal-installer), там это необязательная программа `ilook`. Нужны пакеты `launcher` и `player` (v0.5.2 или новее).
 
 Из собранных файлов: положите `dist/ilook`, `dist/xreal_plex` и содержимое `device/` в один каталог на очках и
 запустите там `sh install.sh`.
